@@ -15,9 +15,6 @@ struct TerminalView: View {
     @State private var draft: [Character] = []
     @State private var focusToken = 0
     @State private var dismissKeyboardToken = 0
-    @State private var cursorVisible = true
-
-    private let cursorBlink = Timer.publish(every: 0.55, on: .main, in: .common).autoconnect()
 
     var body: some View {
         @Bindable var session = app.terminalSession
@@ -28,14 +25,12 @@ struct TerminalView: View {
                 prompt: session.prompt,
                 input: String(input),
                 cursor: cursor,
-                cursorVisible: cursorVisible,
                 busy: session.busy,
+                onTap: { focusInput() },
                 onScrollBegin: { dismissKeyboard() }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black)
-            .contentShape(Rectangle())
-            .onTapGesture { focusInput() }
 
             bottomBar(session)
         }
@@ -58,15 +53,7 @@ struct TerminalView: View {
             .frame(width: 2, height: 2)
             .opacity(0.01)
         }
-        .onReceive(cursorBlink) { _ in
-            if app.terminalSession.busy {
-                cursorVisible = false
-            } else {
-                cursorVisible.toggle()
-            }
-        }
         .onAppear {
-            cursorVisible = true
             focusInput()
         }
         .onDisappear {
@@ -232,7 +219,6 @@ struct TerminalView: View {
 
     private func focusInput() {
         focusToken += 1
-        cursorVisible = true
     }
 
     private func dismissKeyboard() {
@@ -243,7 +229,6 @@ struct TerminalView: View {
 
     private func moveCursor(_ delta: Int) {
         cursor = max(0, min(input.count, cursor + delta))
-        cursorVisible = true
     }
 
     private func handleInsert(_ raw: String) {
@@ -261,7 +246,6 @@ struct TerminalView: View {
             return
         }
         for ch in text { insertCharacter(ch) }
-        cursorVisible = true
     }
 
     private func insertCharacter(_ ch: Character) {
@@ -283,7 +267,6 @@ struct TerminalView: View {
         input.remove(at: idx - 1)
         cursor = idx - 1
         historyIndex = nil
-        cursorVisible = true
     }
 
     private func handleTab() {
@@ -356,7 +339,6 @@ struct TerminalView: View {
             }
             cursor = input.count
         }
-        cursorVisible = true
     }
 
     private func welcomeText() -> String {
@@ -375,32 +357,77 @@ private struct TerminalSurfaceView: UIViewRepresentable {
     let prompt: String
     let input: String
     let cursor: Int
-    let cursorVisible: Bool
     let busy: Bool
+    let onTap: () -> Void
     let onScrollBegin: () -> Void
+
+    struct RenderState: Equatable {
+        let transcript: String
+        let prompt: String
+        let input: String
+        let cursor: Int
+        let busy: Bool
+    }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var isFollowingBottom = true
         var isProgrammaticUpdate = false
-        var lastTranscript = ""
-        var lastPrompt = ""
-        var lastInput = ""
-        var lastCursor = -1
-        var lastCursorVisible = true
-        var lastBusy = false
-        var lastPromptText = ""
         var hasRendered = false
+        var pendingRender = false
+        var lastState: RenderState?
+        var latestState: RenderState?
+        var onTap: (() -> Void)?
         var onScrollBegin: (() -> Void)?
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard !isProgrammaticUpdate else { return }
             let maxY = max(-scrollView.adjustedContentInset.top,
                            scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
-            isFollowingBottom = scrollView.contentOffset.y >= maxY - 36
+            isFollowingBottom = scrollView.contentOffset.y >= maxY - 32
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
             onScrollBegin?()
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate { applyPendingIfNeeded(to: scrollView) }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            applyPendingIfNeeded(to: scrollView)
+        }
+
+        @objc func handleTap() {
+            onTap?()
+        }
+
+        func applyPendingIfNeeded(to scrollView: UIScrollView) {
+            guard pendingRender, let state = latestState, let view = scrollView as? UITextView else { return }
+            pendingRender = false
+            apply(state, to: view)
+        }
+
+        func apply(_ state: RenderState, to view: UITextView) {
+            guard state != lastState else { return }
+            let wasFollowingBottom = isFollowingBottom
+            let savedOffset = view.contentOffset
+            isProgrammaticUpdate = true
+            view.attributedText = TerminalSurfaceView.makeAttributed(state)
+            view.layoutIfNeeded()
+            let maxY = max(-view.adjustedContentInset.top,
+                           view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+            if wasFollowingBottom {
+                if maxY.isFinite {
+                    view.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
+                }
+            } else {
+                let targetY = min(savedOffset.y, maxY)
+                view.setContentOffset(CGPoint(x: savedOffset.x, y: targetY), animated: false)
+            }
+            isProgrammaticUpdate = false
+            lastState = state
+            hasRendered = true
         }
     }
 
@@ -421,54 +448,32 @@ private struct TerminalSurfaceView: UIViewRepresentable {
         view.autocapitalizationType = .none
         view.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         view.delegate = context.coordinator
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.onTap = onTap
         coordinator.onScrollBegin = onScrollBegin
-        let promptText = "\(prompt) $ "
-        let stateChanged = transcript != coordinator.lastTranscript
-            || prompt != coordinator.lastPrompt
-            || input != coordinator.lastInput
-            || cursor != coordinator.lastCursor
-            || cursorVisible != coordinator.lastCursorVisible
-            || busy != coordinator.lastBusy
-            || promptText != coordinator.lastPromptText
-        guard stateChanged || !coordinator.hasRendered else { return }
-        coordinator.hasRendered = true
-
-        let wasFollowingBottom = coordinator.isFollowingBottom
-        let savedOffset = view.contentOffset
-        coordinator.isProgrammaticUpdate = true
-        view.attributedText = makeAttributed()
-        view.layoutIfNeeded()
-        if wasFollowingBottom {
-            // Only follow new output when the user is already at the bottom.
-            let maxY = max(-view.adjustedContentInset.top,
-                           view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
-            if maxY.isFinite {
-                view.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
-            }
-        } else {
-            // Preserve the user's scroll position when reading history.
-            let maxY = max(-view.adjustedContentInset.top,
-                           view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
-            let targetY = min(savedOffset.y, maxY)
-            view.setContentOffset(CGPoint(x: savedOffset.x, y: targetY), animated: false)
+        let state = RenderState(transcript: transcript,
+                                prompt: prompt,
+                                input: input,
+                                cursor: cursor,
+                                busy: busy)
+        coordinator.latestState = state
+        // Never mutate attributedText while the user is dragging/decelerating:
+        // doing so can interrupt the pan gesture and fight the user's scroll position.
+        if view.isDragging || view.isDecelerating || view.isTracking {
+            coordinator.pendingRender = true
+            return
         }
-        coordinator.isProgrammaticUpdate = false
-
-        coordinator.lastTranscript = transcript
-        coordinator.lastPrompt = prompt
-        coordinator.lastInput = input
-        coordinator.lastCursor = cursor
-        coordinator.lastCursorVisible = cursorVisible
-        coordinator.lastBusy = busy
-        coordinator.lastPromptText = promptText
+        coordinator.apply(state, to: view)
     }
 
-    private func makeAttributed() -> NSAttributedString {
+    static func makeAttributed(_ state: RenderState) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseFont = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         let boldFont = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold)
@@ -484,18 +489,18 @@ private struct TerminalSurfaceView: UIViewRepresentable {
             .foregroundColor: outputColor,
             .paragraphStyle: paragraph
         ]
-        result.append(NSAttributedString(string: transcript, attributes: base))
-        guard !busy else { return result }
+        result.append(NSAttributedString(string: state.transcript, attributes: base))
+        if state.busy { return result }
 
         let promptStyle: [NSAttributedString.Key: Any] = [
             .font: boldFont,
             .foregroundColor: mint,
             .paragraphStyle: paragraph
         ]
-        result.append(NSAttributedString(string: "\(prompt) $ ", attributes: promptStyle))
+        result.append(NSAttributedString(string: "\(state.prompt) $ ", attributes: promptStyle))
 
-        let chars = Array(input)
-        let index = max(0, min(cursor, chars.count))
+        let chars = Array(state.input)
+        let index = max(0, min(state.cursor, chars.count))
         let before = String(chars[0..<index])
         let after = String(chars[index...])
         let inputStyle: [NSAttributedString.Key: Any] = [
@@ -504,13 +509,11 @@ private struct TerminalSurfaceView: UIViewRepresentable {
             .paragraphStyle: paragraph
         ]
         result.append(NSAttributedString(string: before, attributes: inputStyle))
-        if cursorVisible {
-            result.append(NSAttributedString(string: "▌", attributes: [
-                .font: baseFont,
-                .foregroundColor: mint,
-                .paragraphStyle: paragraph
-            ]))
-        }
+        result.append(NSAttributedString(string: "▌", attributes: [
+            .font: baseFont,
+            .foregroundColor: mint,
+            .paragraphStyle: paragraph
+        ]))
         result.append(NSAttributedString(string: after, attributes: inputStyle))
         return result
     }
