@@ -14,6 +14,7 @@ struct TerminalView: View {
     @State private var historyIndex: Int?
     @State private var draft: [Character] = []
     @State private var focusToken = 0
+    @State private var dismissKeyboardToken = 0
     @State private var cursorVisible = true
 
     private let cursorBlink = Timer.publish(every: 0.55, on: .main, in: .common).autoconnect()
@@ -28,7 +29,8 @@ struct TerminalView: View {
                 input: String(input),
                 cursor: cursor,
                 cursorVisible: cursorVisible,
-                busy: session.busy
+                busy: session.busy,
+                onScrollBegin: { dismissKeyboard() }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black)
@@ -42,6 +44,7 @@ struct TerminalView: View {
         .overlay(alignment: .topLeading) {
             TerminalInputCapture(
                 focusToken: focusToken,
+                dismissToken: dismissKeyboardToken,
                 onInsert: handleInsert,
                 onDelete: handleDelete,
                 onUp: { historyMove(-1) },
@@ -65,6 +68,9 @@ struct TerminalView: View {
         .onAppear {
             cursorVisible = true
             focusInput()
+        }
+        .onDisappear {
+            dismissKeyboard()
         }
     }
 
@@ -107,6 +113,7 @@ struct TerminalView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.t("复制"))
             Button {
+                dismissKeyboard()
                 dismiss()
             } label: {
                 Text(L10n.t("完成"))
@@ -176,9 +183,8 @@ struct TerminalView: View {
                     keyButton("arrow.left") { moveCursor(-1) }
                     keyButton("arrow.right") { moveCursor(1) }
                     keyButton("escape") { handleEscape() }
-                    keyButton("keyboard.chevron.compact.down") {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                                                        to: nil, from: nil, for: nil)
+                    keyButton("keyboard.chevron.compact.down", refocus: false) {
+                        dismissKeyboard()
                     }
                 }
                 .padding(.horizontal, 12)
@@ -207,10 +213,10 @@ struct TerminalView: View {
         }
     }
 
-    private func keyButton(_ systemImage: String, action: @escaping () -> Void) -> some View {
+    private func keyButton(_ systemImage: String, refocus: Bool = true, action: @escaping () -> Void) -> some View {
         Button {
             action()
-            focusInput()
+            if refocus { focusInput() }
         } label: {
             Image(systemName: systemImage)
                 .font(.system(size: 11, weight: .semibold))
@@ -227,6 +233,12 @@ struct TerminalView: View {
     private func focusInput() {
         focusToken += 1
         cursorVisible = true
+    }
+
+    private func dismissKeyboard() {
+        dismissKeyboardToken += 1
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                        to: nil, from: nil, for: nil)
     }
 
     private func moveCursor(_ delta: Int) {
@@ -365,6 +377,34 @@ private struct TerminalSurfaceView: UIViewRepresentable {
     let cursor: Int
     let cursorVisible: Bool
     let busy: Bool
+    let onScrollBegin: () -> Void
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var isFollowingBottom = true
+        var isProgrammaticUpdate = false
+        var lastTranscript = ""
+        var lastPrompt = ""
+        var lastInput = ""
+        var lastCursor = -1
+        var lastCursorVisible = true
+        var lastBusy = false
+        var lastPromptText = ""
+        var hasRendered = false
+        var onScrollBegin: (() -> Void)?
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !isProgrammaticUpdate else { return }
+            let maxY = max(-scrollView.adjustedContentInset.top,
+                           scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+            isFollowingBottom = scrollView.contentOffset.y >= maxY - 36
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            onScrollBegin?()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -380,16 +420,52 @@ private struct TerminalSurfaceView: UIViewRepresentable {
         view.autocorrectionType = .no
         view.autocapitalizationType = .none
         view.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        view.delegate = context.coordinator
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let attributed = makeAttributed()
-        view.attributedText = attributed
-        let length = attributed.length
-        if length > 0 {
-            view.scrollRangeToVisible(NSRange(location: length, length: 0))
+        let coordinator = context.coordinator
+        coordinator.onScrollBegin = onScrollBegin
+        let promptText = "\(prompt) $ "
+        let stateChanged = transcript != coordinator.lastTranscript
+            || prompt != coordinator.lastPrompt
+            || input != coordinator.lastInput
+            || cursor != coordinator.lastCursor
+            || cursorVisible != coordinator.lastCursorVisible
+            || busy != coordinator.lastBusy
+            || promptText != coordinator.lastPromptText
+        guard stateChanged || !coordinator.hasRendered else { return }
+        coordinator.hasRendered = true
+
+        let wasFollowingBottom = coordinator.isFollowingBottom
+        let savedOffset = view.contentOffset
+        coordinator.isProgrammaticUpdate = true
+        view.attributedText = makeAttributed()
+        view.layoutIfNeeded()
+        if wasFollowingBottom {
+            // Only follow new output when the user is already at the bottom.
+            let maxY = max(-view.adjustedContentInset.top,
+                           view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+            if maxY.isFinite {
+                view.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
+            }
+        } else {
+            // Preserve the user's scroll position when reading history.
+            let maxY = max(-view.adjustedContentInset.top,
+                           view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+            let targetY = min(savedOffset.y, maxY)
+            view.setContentOffset(CGPoint(x: savedOffset.x, y: targetY), animated: false)
         }
+        coordinator.isProgrammaticUpdate = false
+
+        coordinator.lastTranscript = transcript
+        coordinator.lastPrompt = prompt
+        coordinator.lastInput = input
+        coordinator.lastCursor = cursor
+        coordinator.lastCursorVisible = cursorVisible
+        coordinator.lastBusy = busy
+        coordinator.lastPromptText = promptText
     }
 
     private func makeAttributed() -> NSAttributedString {
@@ -444,6 +520,7 @@ private struct TerminalSurfaceView: UIViewRepresentable {
 
 private struct TerminalInputCapture: UIViewRepresentable {
     let focusToken: Int
+    let dismissToken: Int
     let onInsert: (String) -> Void
     let onDelete: () -> Void
     let onUp: () -> Void
@@ -456,6 +533,7 @@ private struct TerminalInputCapture: UIViewRepresentable {
 
     final class Coordinator {
         var lastFocusToken = -1
+        var lastDismissToken = 0
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -476,6 +554,12 @@ private struct TerminalInputCapture: UIViewRepresentable {
         view.onTabKey = onTab
         view.onEscapeKey = onEscape
         view.onCtrlCKey = onCtrlC
+        if context.coordinator.lastDismissToken != dismissToken {
+            context.coordinator.lastDismissToken = dismissToken
+            DispatchQueue.main.async { [weak view] in
+                view?.resignFirstResponder()
+            }
+        }
         if context.coordinator.lastFocusToken != focusToken {
             context.coordinator.lastFocusToken = focusToken
             DispatchQueue.main.async { [weak view] in

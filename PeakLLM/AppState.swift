@@ -150,6 +150,77 @@ final class AppState {
             }
         }
         #endif
+        if options.terminalTest {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard let self else { return }
+                let logPath = (self.workspace.appWorkspacePath as NSString).appendingPathComponent("terminal-test.log")
+                FileManager.default.createFile(atPath: logPath, contents: Data())
+                func log(_ text: String) {
+                    if let handle = FileHandle(forWritingAtPath: logPath) {
+                        handle.seekToEndOfFile()
+                        handle.write(Data((text + "\n").utf8))
+                        handle.closeFile()
+                    }
+                }
+                log("TERMINAL_TEST_START dev=\(TerminalSession.isDeveloper) busy=\(self.terminalSession.busy)")
+
+                // 1) 流式输出：命令结束前 transcript 就应出现 STREAM_1
+                let streamTask = Task { @MainActor in
+                    await self.terminalSession.run("sh -c 'echo STREAM_1; sleep 0.6; echo STREAM_2; sleep 0.6; echo STREAM_3'")
+                }
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                let early = self.terminalSession.transcript.contains("STREAM_1")
+                let busyDuring = self.terminalSession.busy
+                let streamOut = await streamTask.value
+                log("STREAM early_contains_STREAM_1=\(early) busy_during=\(busyDuring) out=\(streamOut.replacingOccurrences(of: "\n", with: " | "))")
+
+                // 2) Ctrl+C 中断
+                let start1 = Date()
+                let interruptTask = Task { @MainActor in
+                    await self.terminalSession.run("sleep 30")
+                }
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                let busyBeforeInterrupt = self.terminalSession.busy
+                self.terminalSession.interruptCurrent()
+                var waited = 0
+                while self.terminalSession.busy && waited < 4_000_000_000 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited += 100_000_000
+                }
+                let interruptOut = await interruptTask.value
+                log("INTERRUPT busy_before=\(busyBeforeInterrupt) busy_after=\(self.terminalSession.busy) elapsed=\(String(format: "%.2f", Date().timeIntervalSince(start1))) out=\(interruptOut.replacingOccurrences(of: "\n", with: " | "))")
+
+                // 3) 强制终止
+                let start2 = Date()
+                let forceTask = Task { @MainActor in
+                    await self.terminalSession.run("sleep 30")
+                }
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                let busyBeforeForce = self.terminalSession.busy
+                self.terminalSession.forceTerminateCurrent()
+                var waited2 = 0
+                while self.terminalSession.busy && waited2 < 4_000_000_000 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited2 += 100_000_000
+                }
+                let forceOut = await forceTask.value
+                log("FORCE busy_before=\(busyBeforeForce) busy_after=\(self.terminalSession.busy) elapsed=\(String(format: "%.2f", Date().timeIntervalSince(start2))) out=\(forceOut.replacingOccurrences(of: "\n", with: " | "))")
+
+                // 4) timeout 命令
+                let start3 = Date()
+                let timeoutOut = await self.terminalSession.run("timeout 1 sleep 5")
+                let elapsed3 = Date().timeIntervalSince(start3)
+                log("TIMEOUT_CMD elapsed=\(String(format: "%.2f", elapsed3)) out=\(timeoutOut.replacingOccurrences(of: "\n", with: " | "))")
+
+                // 5) env 命令
+                let envOut = await self.terminalSession.run("env --dirs")
+                log("ENV_DIRS has_bundle=\(envOut.contains("PeakLLMDev.app/bin")) has_shortcut=\(envOut.contains("AppBundle/bin"))")
+
+                log("TERMINAL_TEST_DONE")
+                EngineLog.shared.add("TERMINAL_TEST_DONE")
+            }
+        }
         if options.pkgTest {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -654,6 +725,7 @@ final class AppState {
         var clearContext = false
         var pkgTest = false
         var ashellTest = false
+        var terminalTest = false
         var workspaceTier: Int?
         var workspacePathTest: String?
         var viewerTest: String?
@@ -728,6 +800,8 @@ final class AppState {
                     pkgTest = true
                 case "--ashell-test":
                     ashellTest = true
+                case "--terminal-test":
+                    terminalTest = true
                 case "--tier":
                     if index + 1 < args.count { workspaceTier = Int(args[index + 1]); index += 1 }
                 case "--workspace-path-test":
