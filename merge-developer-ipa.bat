@@ -16,15 +16,15 @@ if not defined WORK_DIR (
 )
 cd /d "%WORK_DIR%"
 
-set "EXPECT1=71bbe65be164bd3b894d41923979857882d23cbdf5bfd89d6b20131f8da399e5"
-set "EXPECT2=e4900f2b4e6345a1a74faa18c07f56cad0a66dc7ba2458fea3aa6c4b4d220740"
+set "EXPECT1=a909afa2477f1635d2d351c477ad4e0feca7a69d3b8528760c2516091598078b"
+set "EXPECT2=1a11efd3ef191024d8e41959e7d068836905ac7fda1ed1d4d4bffb0e26d7b9ce"
 
 where powershell >nul 2>&1
 if not errorlevel 1 (
   echo Verifying SHA-256 checksums...
   powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $h1=(Get-FileHash -Algorithm SHA256 -LiteralPath 'PeakLLM-developer.ipa.part1').Hash.ToLower(); if($h1 -ne '%EXPECT1%'){Write-Host ('Error: SHA-256 mismatch for part1. expected %EXPECT1%, actual ' + $h1); exit 1}; $h2=(Get-FileHash -Algorithm SHA256 -LiteralPath 'PeakLLM-developer.ipa.part2').Hash.ToLower(); if($h2 -ne '%EXPECT2%'){Write-Host ('Error: SHA-256 mismatch for part2. expected %EXPECT2%, actual ' + $h2); exit 1}; Write-Host 'SHA-256 verification passed for part1 and part2.'"
   if errorlevel 1 (
-    echo Re-download the parts from the v1.0.0 Release and try again.
+    echo Re-download the parts from the v1.1.0 Release and try again.
     pause
     exit /b 1
   )
